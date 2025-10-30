@@ -10,6 +10,7 @@
     #chatLog p { background: #f0f0f0; padding: 5px; border-radius: 5px; }
     #chatLog strong { color: #333; }
     #fileContent { white-space: pre-wrap; background: #eef; padding: 10px; margin-top: 10px; border: 1px solid #ccc; }
+    select { margin-top: 10px; }
   </style>
 </head>
 <body>
@@ -19,20 +20,27 @@
   <div id="fileContent">【ここに読み込まれた文書の内容が表示されます】</div>
 
   <textarea id="userInput" placeholder="質問を入力してください..."></textarea>
-  <button id="sendButton">送信</button> <div id="chatLog"></div>
+  <br>
+  <label for="modelSelect">モデル選択:</label>
+  <select id="modelSelect">
+    <option value="gemma:7b">Gemma 7B</option>
+    <option value="gpt-oss:20b">GPT-OSS 20B</option>
+  </select>
+  <br>
+  <button id="sendButton">送信</button>
+  <div id="chatLog"></div>
 
   <script>
     let documents = [];
 
-    // --- ファイル入力のイベントリスナー ---
+    // ファイル読み込み
     document.getElementById('fileInput').addEventListener('change', function () {
       const files = this.files;
-      documents = []; // ドキュメントをリセット
+      documents = [];
       let displayText = '';
       const fileContentDiv = document.getElementById('fileContent');
       fileContentDiv.textContent = 'ファイルを読み込み中です...';
 
-      // Promise.allで全てのファイル読み込み完了を待つ
       const fileReads = Array.from(files).map(file => {
         return new Promise((resolve, reject) => {
           const reader = new FileReader();
@@ -56,16 +64,14 @@
         });
     });
 
-    // --- 関連文書検索ロジック ---
+    // 関連文書検索
     function findRelevantDocs(query, docs, topK = 3) {
       if (!docs || docs.length === 0) return [];
       const scores = docs.map(doc => {
-        // nullチェックと小文字化
         const content = (doc.content || '').toLowerCase();
         const terms = query.toLowerCase().split(/\s+/).filter(t => t.length > 0);
         let score = 0;
         terms.forEach(term => {
-          // 正規表現のエスケープ処理を追加 (より厳密にするなら必要だが、今回は簡略化)
           const count = (content.match(new RegExp(term, 'g')) || []).length;
           score += count;
         });
@@ -74,19 +80,19 @@
       return scores.sort((a, b) => b.score - a.score).slice(0, topK);
     }
 
-    // --- モデル送信ロジック ---
+    // モデル送信
     async function sendToModel() {
       const userInputElement = document.getElementById('userInput');
       const userInput = userInputElement.value.trim();
       const chatLog = document.getElementById('chatLog');
       const sendButton = document.getElementById('sendButton');
+      const modelSelect = document.getElementById('modelSelect').value;
 
       if (!userInput) {
         alert("質問を入力してください。");
         return;
       }
-      
-      // 処理中のUIフィードバック
+
       sendButton.disabled = true;
       sendButton.textContent = '送信中...';
       chatLog.innerHTML += `<p><strong>質問:</strong> ${userInput}</p>`;
@@ -94,12 +100,10 @@
       responseParagraph.innerHTML = '<strong>回答:</strong> ';
       chatLog.appendChild(responseParagraph);
 
-      // RAGコンテキストの生成
       const relevantDocs = findRelevantDocs(userInput, documents);
-      const context = relevantDocs.map(doc => `【${doc.name}】\n${doc.content}`).join('\n\n').slice(0, 3000);
-      
-      // プロンプトの生成
-      const prompt = `あなたはRAGシステムとして機能します。提供された以下の文書に基づいて、ユーザーの質問に日本語で簡潔に答えてください。文書に関連情報がない場合は、その旨を伝えてください。
+      const context = relevantDocs.map(doc => `【${doc.name}】\n${doc.content}`).join('\n\n').slice(0, 5000);
+
+      const prompt = `あなたはRAGシステムとして機能します。以下の文書に基づいて、ユーザーの質問に日本語で簡潔に答えてください。関連情報がない場合はその旨を伝えてください。
 
 --- 文書 ---
 ${context}
@@ -107,19 +111,19 @@ ${context}
 
 質問: ${userInput}`;
 
-      let result = '';
+      let numCtx = modelSelect === 'gpt-oss:20b' ? 8192 : 4096;
+
       try {
         const response = await fetch('http://localhost:11434/api/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            model: 'gemma:7b',
+            model: modelSelect,
             prompt: prompt,
             stream: true,
-            // 追加設定: モデルの応答をより制御するため
             options: {
-                temperature: 0.1,
-                num_ctx: 4096 // コンテキストウィンドウサイズを増やす
+              temperature: 0.1,
+              num_ctx: numCtx
             }
           })
         });
@@ -129,37 +133,30 @@ ${context}
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
-        
+        let result = '';
+
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          
+
           const chunk = decoder.decode(value, { stream: true });
-          
-          // ストリーム応答処理 (複数行のJSONチャンクに対応)
           chunk.trim().split('\n').forEach(line => {
-             if (line) {
-                 try {
-                     const json = JSON.parse(line);
-                     if (json.response) {
-                         result += json.response;
-                         responseParagraph.innerHTML = `<strong>回答:</strong> ${result.replace(/\n/g, '<br>')}`;
-                     }
-                     if (json.done) {
-                        // 応答終了
-                     }
-                 } catch (e) {
-                     // console.warn("JSON parse error on line:", line, e);
-                     // JSONパースエラーはストリームの途中で発生しやすいため、
-                     // 応答が継続することを期待して無視または最小限のログに留める
-                 }
-             }
+            if (line) {
+              try {
+                const json = JSON.parse(line);
+                if (json.response) {
+                  result += json.response;
+                  responseParagraph.innerHTML = `<strong>回答:</strong> ${result.replace(/\n/g, '<br>')}`;
+                }
+              } catch (e) {
+                // JSONパースエラーは無視
+              }
+            }
           });
         }
-        
-        // 最終的な回答を表示
+
         responseParagraph.innerHTML = `<strong>回答:</strong> ${result.replace(/\n/g, '<br>')}`;
-        userInputElement.value = ''; // 入力欄をクリア
+        userInputElement.value = '';
 
       } catch (error) {
         responseParagraph.innerHTML = `<strong>回答:</strong> エラーが発生しました: ${error.message}`;
@@ -167,23 +164,18 @@ ${context}
       } finally {
         sendButton.disabled = false;
         sendButton.textContent = '送信';
-        chatLog.scrollTop = chatLog.scrollHeight; // スクロールを最新に
+        chatLog.scrollTop = chatLog.scrollHeight;
       }
     }
-    
-    // --- DOMContentLoadedでイベントリスナーを登録 (重要) ---
-    // これにより、HTML要素がすべてロードされた後に、JavaScriptが実行され、
-    // sendToModel関数が定義された後にボタンにイベントが設定されます。
+
     document.addEventListener('DOMContentLoaded', () => {
-        document.getElementById('sendButton').addEventListener('click', sendToModel);
-        
-        // Enterキーでも送信できるようにする (Optional)
-        document.getElementById('userInput').addEventListener('keypress', function(e) {
-            if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                sendToModel();
-            }
-        });
+      document.getElementById('sendButton').addEventListener('click', sendToModel);
+      document.getElementById('userInput').addEventListener('keypress', function(e) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          sendToModel();
+        }
+      });
     });
   </script>
 </body>
